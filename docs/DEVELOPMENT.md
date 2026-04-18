@@ -6,14 +6,14 @@
 |------|------|------|--------|
 | `JWT_SECRET` | JWT 簽名密鑰 | **是**（啟動失敗） | 無 |
 | `PORT` | HTTP 監聽埠 | 否 | `3001` |
-| `BASE_URL` | Server 對外 URL（OpenAPI 文件用） | 否 | `http://localhost:3001` |
+| `BASE_URL` | Server 對外 URL（OpenAPI 文件 + ECPay 回呼 `OrderResultURL` / `ReturnURL` / `ClientBackURL` 基底） | 否 | `http://localhost:3001` |
 | `FRONTEND_URL` | CORS 允許的來源 | 否 | `http://localhost:3001` |
 | `ADMIN_EMAIL` | Seed 管理員帳號 email | 否 | `admin@hexschool.com` |
 | `ADMIN_PASSWORD` | Seed 管理員帳號密碼 | 否 | `12345678` |
-| `ECPAY_MERCHANT_ID` | 綠界商店代號（預留） | 否 | `3002607`（測試帳號） |
-| `ECPAY_HASH_KEY` | 綠界 HashKey（預留） | 否 | 測試用 |
-| `ECPAY_HASH_IV` | 綠界 HashIV（預留） | 否 | 測試用 |
-| `ECPAY_ENV` | 綠界環境（`staging` / `production`，預留） | 否 | `staging` |
+| `ECPAY_MERCHANT_ID` | 綠界商店代號（AIO 金流） | 否 | `3002607`（官方測試帳號） |
+| `ECPAY_HASH_KEY` | 綠界 HashKey（CheckMacValue 計算用） | 否 | 官方測試值 |
+| `ECPAY_HASH_IV` | 綠界 HashIV（CheckMacValue 計算用） | 否 | 官方測試值 |
+| `ECPAY_ENV` | 綠界環境；`production` → `payment.ecpay.com.tw`，其餘 → `payment-stage.ecpay.com.tw` | 否 | `staging` |
 | `NODE_ENV` | 執行環境，影響 bcrypt salt rounds | 否 | — |
 
 > `NODE_ENV=test` 時 bcrypt salt rounds 降為 1 以加速測試。測試環境需確認 `.env` 中的 `JWT_SECRET` 有效。

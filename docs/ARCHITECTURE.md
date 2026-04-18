@@ -25,19 +25,22 @@
 ├── server.js                    # 進入點：啟動 HTTP server，檢查 JWT_SECRET
 ├── app.js                       # Express 應用設定：middleware、路由掛載
 ├── src/
-│   ├── database.js              # DB 連線、建表、seed 資料（admin 帳號 + 8 種花卉商品）
+│   ├── database.js              # DB 連線、建表、seed 資料（admin 帳號 + 8 種花卉商品）、orders 表 ECPay 欄位 migration
 │   ├── middleware/
 │   │   ├── authMiddleware.js    # JWT 驗證，成功後將 { userId, email, role } 掛到 req.user
 │   │   ├── adminMiddleware.js   # 角色檢查，req.user.role 必須為 'admin'
 │   │   ├── sessionMiddleware.js # 讀取 X-Session-Id header，掛到 req.sessionId
-│   │   └── errorHandler.js     # 全域錯誤處理，過濾 500 錯誤細節，統一回應格式
+│   │   └── errorHandler.js     # 全域錯誤處理，過濾 500 錯誤細節,統一回應格式
+│   ├── services/
+│   │   └── ecpayService.js      # 綠界 AIO 金流服務模組（CheckMacValue、AIO 表單參數、QueryTradeInfo 主動查詢）
 │   └── routes/
 │       ├── authRoutes.js        # /api/auth：register、login、profile
 │       ├── productRoutes.js     # /api/products：公開商品列表與詳情
 │       ├── cartRoutes.js        # /api/cart：購物車（雙模式認證）
-│       ├── orderRoutes.js       # /api/orders：用戶訂單（JWT 必須）
+│       ├── orderRoutes.js       # /api/orders：用戶訂單（JWT 必須）；含 ECPay 表單產生、付款狀態主動查詢
 │       ├── adminProductRoutes.js# /api/admin/products：後台商品 CRUD（admin 必須）
 │       ├── adminOrderRoutes.js  # /api/admin/orders：後台訂單查詢（admin 必須）
+│       ├── ecpayRoutes.js       # /ecpay：綠界瀏覽器導回與 Server Notify（免 auth）
 │       └── pageRoutes.js        # 頁面路由：渲染 EJS 模板
 ├── views/
 │   ├── layouts/
@@ -80,7 +83,7 @@
 │           ├── checkout.js      # 結帳：填寫收件資訊、建立訂單
 │           ├── login.js         # 登入 / 註冊表單
 │           ├── orders.js        # 我的訂單列表
-│           ├── order-detail.js  # 訂單詳情、模擬付款
+│           ├── order-detail.js  # 訂單詳情、ECPay 付款跳轉、主動確認付款狀態
 │           ├── admin-products.js# 後台：商品 CRUD 操作
 │           └── admin-orders.js  # 後台：訂單篩選與查看
 ├── tests/
@@ -128,6 +131,7 @@
 | `/api/orders` | `orderRoutes.js` | JWT（必須） | 用戶訂單建立與查詢 |
 | `/api/admin/products` | `adminProductRoutes.js` | JWT + admin role | 後台商品管理 |
 | `/api/admin/orders` | `adminOrderRoutes.js` | JWT + admin role | 後台訂單查詢 |
+| `/ecpay` | `ecpayRoutes.js` | 無（綠界回呼，以 CheckMacValue 驗證） | 綠界瀏覽器導回 / Server Notify |
 | `/` | `pageRoutes.js` | 無（前端 JS 自行控制） | SSR 頁面渲染 |
 
 ---
@@ -260,9 +264,15 @@ SQL 查詢依此動態拼接 `WHERE` 條件，確保用戶只能操作自己的�
 | recipient_address | TEXT | NOT NULL | 收件地址 |
 | total_amount | INTEGER | NOT NULL | 訂單總金額（下單當下快照） |
 | status | TEXT | NOT NULL, DEFAULT 'pending', CHECK IN ('pending','paid','failed') | 訂單狀態 |
+| merchant_trade_no | TEXT | UNIQUE（partial index，NULL 除外） | 送給綠界的交易編號（≤ 20 字元，格式：`EC` + 10 位 Unix 秒 + 6 位 hex） |
+| ecpay_trade_no | TEXT | — | 綠界回傳的交易編號（`TradeNo`），付款成功後寫入 |
+| payment_type | TEXT | — | 綠界回傳的付款方式（例如 `Credit_CreditCard`） |
+| paid_at | TEXT | — | 綠界回傳的付款完成時間（`PaymentDate`，格式 `yyyy/MM/dd HH:mm:ss`） |
 | created_at | TEXT | NOT NULL, DEFAULT datetime('now') | 建立時間 |
 
 訂單狀態流：`pending` → `paid`（付款成功）或 `pending` → `failed`（付款失敗）。一旦離開 pending 狀態即不可再變更。
+
+> **ECPay 欄位 migration**：為相容既有資料庫，`src/database.js` 於啟動時以 `PRAGMA table_info(orders)` 檢查欄位存在，透過 `ALTER TABLE ... ADD COLUMN` 逐一補齊；`merchant_trade_no` 採 partial unique index（`CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_merchant_trade_no ... WHERE merchant_trade_no IS NOT NULL`），避免多筆 NULL 相互衝突。
 
 ### order_items
 
@@ -317,3 +327,56 @@ function generateOrderNo() {
   return `ORD-${dateStr}-${random}`; // 'ORD-20260418-A3F2B'
 }
 ```
+
+---
+
+## 綠界 ECPay 金流整合架構
+
+本專案運行於本地端（`http://localhost:3001`），無法接收綠界的 Server Notify（`ReturnURL` 的 S2S POST）。付款狀態的權威來源改為**主動呼叫綠界 `QueryTradeInfo` API**。
+
+### 整體資料流
+
+```
+建立訂單時已寫入 merchant_trade_no
+                ↓
+[前端] 按「前往綠界付款」
+                ↓
+POST /api/orders/:id/ecpay-form
+    → buildAioFormParams 組出 AIO 參數 + CheckMacValue
+    → 回傳 { action, params }
+                ↓
+[前端] 動態 <form> auto-submit 至 payment-stage.ecpay.com.tw/Cashier/AioCheckOut/V5
+                ↓
+[綠界頁面] 消費者完成付款
+                ↓
+[綠界] 瀏覽器導回 POST /ecpay/result（OrderResultURL）
+    → 驗證 CheckMacValue（crypto.timingSafeEqual）
+    → reconcileByMerchantTradeNo() 呼叫 QueryTradeInfo 作為權威確認
+    → UPDATE orders SET status=... WHERE id=? AND status='pending'（冪等）
+    → redirect /orders/:id?payment=success|failed|cancel
+                ↓
+[前端] order-detail 頁面依 ?payment= 顯示結果橫幅
+```
+
+### 三個回呼端點
+
+| 端點 | 綠界對應 | 用途 | 於本地是否會被觸發 |
+|------|---------|------|-------------------|
+| `POST /ecpay/result` | `OrderResultURL` | 消費者瀏覽器導回 | ✅ 主要流程 |
+| `POST /ecpay/notify` | `ReturnURL` | Server-to-Server 通知 | ❌（本地收不到，預留供未來部署公開環境） |
+| `GET /ecpay/client-back` | `ClientBackURL` | 消費者按「取消/返回」 | ✅ 單純導回訂單頁 |
+
+### 備援：使用者主動查詢
+
+若消費者關閉瀏覽器沒走完 `OrderResultURL` 導回流程，訂單詳情頁提供「重新確認付款狀態」按鈕，呼叫 `POST /api/orders/:id/verify-payment` 觸發 `QueryTradeInfo` 主動同步。此端點冪等，重複呼叫不影響已更新狀態。
+
+### 關鍵實作細節
+
+- **CheckMacValue（CMV-SHA256）**：`src/services/ecpayService.js` 提供 `ecpayUrlEncode`（實作 `encodeURIComponent` → `%20→+` → `~→%7e` → `'→%27` → `.toLowerCase()` → .NET 七字元替換）與 `generateCheckMacValue` / `verifyCheckMacValue`（以 `crypto.timingSafeEqual` 比對）。
+- **`MerchantTradeNo`**：格式 `EC` + 10 位 Unix 秒 + 6 位 hex，共 18 字元，符合綠界 ≤ 20 字元英數字限制，訂單建立 transaction 內產生並寫入 DB。
+- **`ItemName`**：多品項以 `#` 分隔，並截斷至 200 字元內以避免觸發綠界 400 字元截斷造成 CheckMacValue 不符。
+- **`MerchantTradeDate`**：UTC+8 格式 `yyyy/MM/dd HH:mm:ss`。
+- **`QueryTradeInfo`**：`TimeStamp` 使用 `Math.floor(Date.now()/1000)`（3 分鐘內有效），回應為 URL-encoded 字串，以 `URLSearchParams` 解析並驗證 CheckMacValue。
+- **狀態對應**：`TradeStatus='1'` → `paid`；`'10200095' / '10100248' / '10100254'` → `failed`；`'0'` → 維持 `pending`。
+- **環境切換**：`ECPAY_ENV === 'production'` → `https://payment.ecpay.com.tw`，其餘 → `https://payment-stage.ecpay.com.tw`。
+- **HashKey/HashIV 只在 Server**：僅透過 `process.env` 讀取，絕不出現在前端或版本控制。

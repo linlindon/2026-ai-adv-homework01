@@ -7,7 +7,8 @@
 | 用戶認證（Auth） | 完成 | 註冊、登入、JWT 發放、個人資料 |
 | 商品列表（Products） | 完成 | 公開分頁列表、商品詳情 |
 | 購物車（Cart） | 完成 | 雙模式認證（訪客/登入）、數量累加、庫存檢查 |
-| 訂單（Orders） | 完成 | 從購物車建立、扣庫存 transaction、模擬付款 |
+| 訂單（Orders） | 完成 | 從購物車建立、扣庫存 transaction |
+| 綠界 ECPay 金流 | 完成 | AIO 信用卡付款（跳轉）、瀏覽器導回、`QueryTradeInfo` 主動查詢、使用者手動確認付款狀態 |
 | 後台商品管理（Admin Products） | 完成 | CRUD、刪除前檢查未完成訂單 |
 | 後台訂單管理（Admin Orders） | 完成 | 列表（含狀態篩選）、詳情 |
 | 前台 SSR 頁面 | 完成 | EJS 渲染，JS 另行呼叫 API |
@@ -231,13 +232,14 @@
 2. 若購物車為空，回 400 `CART_EMPTY`
 3. 逐項確認庫存，任一不足則回 400 `STOCK_INSUFFICIENT`（列出不足商品名稱）
 4. 計算總金額（Σ price × quantity，以下單當時商品價格為準）
-5. **Transaction 內**：
-   - INSERT orders（含訂單號 `ORD-YYYYMMDD-XXXXX`）
-   - INSERT order_items（每項商品的名稱、價格、數量**快照**，price_id 保留但無 FK）
+5. 以 `ecpayService.generateMerchantTradeNo()` 產生綠界交易編號（`EC` + Unix 秒 + 6 位 hex，共 18 字元）
+6. **Transaction 內**：
+   - INSERT orders（含訂單號 `ORD-YYYYMMDD-XXXXX` 與 `merchant_trade_no`）
+   - INSERT order_items（每項商品的名稱、價格、數量**快照**，product_id 保留但無 FK）
    - UPDATE products SET stock = stock - quantity（每個商品）
    - DELETE FROM cart_items WHERE user_id = ?（清空購物車）
 
-**成功回應（201）**：回傳訂單 id、order_no、total_amount、status、items、created_at
+**成功回應（201）**：回傳訂單 id、order_no、merchant_trade_no、total_amount、status、items、created_at
 
 ---
 
@@ -257,7 +259,74 @@
 
 ---
 
-### PATCH /api/orders/:id/pay — 模擬付款
+### POST /api/orders/:id/ecpay-form — 取得綠界 AIO 付款表單參數
+
+**認證**：JWT（必須）；訂單必須屬於當前用戶
+
+**業務邏輯**：
+1. 確認訂單存在、屬於當前用戶、`status === 'pending'`，否則回 400 `INVALID_STATUS`
+2. 呼叫 `ecpayService.buildAioFormParams({ order, items, baseUrl })` 組出 AIO 欄位與 `CheckMacValue`
+3. 回傳 `{ data: { action, params } }`，前端據此動態建立隱藏 `<form>` 並 `submit()` 跳轉至綠界付款頁
+
+**成功回應（200）**：
+```json
+{
+  "data": {
+    "action": "https://payment-stage.ecpay.com.tw/Cashier/AioCheckOut/V5",
+    "params": {
+      "MerchantID": "3002607",
+      "MerchantTradeNo": "EC1713423456A3F2B1",
+      "MerchantTradeDate": "2026/04/18 14:30:45",
+      "TotalAmount": "3360",
+      "TradeDesc": "...",
+      "ItemName": "粉色玫瑰花束 x 2",
+      "ReturnURL": "http://localhost:3001/ecpay/notify",
+      "OrderResultURL": "http://localhost:3001/ecpay/result",
+      "ClientBackURL": "http://localhost:3001/ecpay/client-back?orderId=...",
+      "ChoosePayment": "Credit",
+      "EncryptType": "1",
+      "CheckMacValue": "..."
+    }
+  },
+  "error": null,
+  "message": "成功"
+}
+```
+
+**錯誤情境**：
+- 400 `INVALID_STATUS`：訂單已非 pending（例如已付款、已失敗）
+- 404 `NOT_FOUND`：訂單不存在或不屬於自己
+
+---
+
+### POST /api/orders/:id/verify-payment — 主動查詢付款狀態
+
+**認證**：JWT（必須）；訂單必須屬於當前用戶
+
+**用途**：本專案僅運行於本地端，無法接收綠界 Server Notify，故付款狀態以此端點主動呼叫綠界 `QueryTradeInfo` 為權威。用於：
+1. `/ecpay/result` 收到瀏覽器導回時內部呼叫（交由 `ecpayRoutes.js` 的共用邏輯）
+2. 使用者在訂單詳情頁按下「重新確認付款狀態」時呼叫（例如消費者關瀏覽器未完成導回）
+
+**業務邏輯**：
+1. 讀取訂單，確認屬於當前用戶
+2. 若尚未有 `merchant_trade_no`，回 400 `INVALID_STATUS`
+3. 呼叫 `ecpayService.queryTradeInfo(merchant_trade_no)` 取得綠界交易資訊（含 CheckMacValue 驗證）
+4. 依 `TradeStatus` 以 `UPDATE ... WHERE id=? AND status='pending'` 做**冪等**更新：
+   - `'1'` → `status='paid'`，寫入 `ecpay_trade_no`、`payment_type`、`paid_at`
+   - `'10200095' / '10100248' / '10100254'` → `status='failed'`
+   - `'0'` → 維持 `pending`，`message: '尚未付款'`
+5. 回傳最新訂單資料
+
+**錯誤情境**：
+- 400 `INVALID_STATUS`：訂單尚未送往綠界（無 `merchant_trade_no`）
+- 404 `NOT_FOUND`：訂單不存在或不屬於自己
+- 502/5xx：與綠界 API 通訊異常
+
+---
+
+### PATCH /api/orders/:id/pay — 模擬付款（僅供測試）
+
+> **開發測試用途**：此端點在 ECPay 整合完成後仍保留，tests/orders.test.js 仍依賴它驗證狀態轉換邏輯。前台 UI 已移除觸發入口，正式付款請走 `POST /:id/ecpay-form` 與 `POST /:id/verify-payment`。
 
 **請求 body**：
 
@@ -359,3 +428,49 @@
 | `/orders/:id` | `order-detail` | 訂單詳情；`paymentResult` 由 query param `?payment=` 傳入 |
 | `/admin/products` | `admin-products` | 後台商品管理（admin layout） |
 | `/admin/orders` | `admin-orders` | 後台訂單管理（admin layout） |
+
+---
+
+## 8. 綠界 ECPay 回呼路由
+
+**路由前綴**：`/ecpay`
+**認證**：免 auth（綠界側發出的請求，以 `CheckMacValue` 驗證來源）
+
+本專案僅運行於本地端，無法接收綠界 Server Notify。付款狀態的權威來源為後端主動呼叫 `QueryTradeInfo`；以下端點均會觸發該主動查詢作為最終確認，避免偽造回呼。
+
+### POST /ecpay/result — 消費者瀏覽器導回（OrderResultURL）
+
+由綠界付款頁透過瀏覽器以 Form POST 導回。
+
+**業務邏輯**：
+1. 以 `MerchantTradeNo` 找到訂單；找不到則直接導回 `/orders`
+2. 以 `ecpayService.verifyCheckMacValue` 驗證參數（`crypto.timingSafeEqual`）；驗證失敗僅 log warning，不中斷流程（仍以主動查詢為權威）
+3. 呼叫 `reconcileByMerchantTradeNo` → 內部呼叫 `queryTradeInfo` 並以冪等 SQL 更新訂單狀態
+4. 依最終狀態 `res.redirect('/orders/:id?payment=success|failed|cancel')`
+
+### POST /ecpay/notify — 伺服器回呼（ReturnURL，預留）
+
+**本機環境不會被觸發**，實作保留供未來部署至公開環境時啟用：
+
+1. 驗證 `CheckMacValue`
+2. 驗證成功 → 呼叫 `reconcileByMerchantTradeNo` 主動查詢與更新
+3. 固定回應 `Content-Type: text/plain`、body `1|OK`、HTTP 200
+
+### GET /ecpay/client-back — 消費者取消返回（ClientBackURL）
+
+消費者在綠界頁面按「取消／返回」時導回。
+
+- 僅將瀏覽器導回訂單詳情頁 `/orders/:id?payment=cancel`
+- **不觸發** `QueryTradeInfo`（消費者未完成付款）
+
+### 前端 UI 呈現
+
+`views/pages/order-detail.ejs` 依 `order.status` 顯示不同按鈕：
+
+| 訂單狀態 | 顯示按鈕 |
+|---------|---------|
+| `pending` | 「前往綠界付款」（`handleEcpayPay`） + 「重新確認付款狀態」（`handleVerifyPayment`） |
+| `failed` | 「重新確認付款狀態」 |
+| `paid` | 無操作按鈕 |
+
+同時依 `?payment=` query param 顯示付款結果橫幅（`success` / `failed` / `cancel`）。
