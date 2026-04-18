@@ -70,21 +70,30 @@
       </table>
     </div>
 
-    <!-- Payment Buttons -->
-    <div v-if="order.status === 'pending'" class="flex gap-4">
+    <!-- Payment Actions -->
+    <div v-if="order.status === 'pending'" class="flex flex-wrap gap-4">
       <button
-        @click="handlePaySuccess"
+        @click="handleEcpayPay"
         :disabled="paying"
-        class="bg-sage text-white px-8 py-3 rounded-full text-sm font-medium hover:bg-sage/90 transition-colors disabled:opacity-50"
+        class="bg-rose-primary text-white px-8 py-3 rounded-full text-sm font-medium hover:bg-rose-primary/90 transition-colors disabled:opacity-50"
       >
-        {{ paying ? '處理中...' : '付款成功' }}
+        {{ paying ? '處理中...' : '前往綠界付款' }}
       </button>
       <button
-        @click="handlePayFail"
-        :disabled="paying"
-        class="bg-red-500 text-white px-8 py-3 rounded-full text-sm font-medium hover:bg-red-600 transition-colors disabled:opacity-50"
+        @click="handleVerifyPayment"
+        :disabled="verifying"
+        class="bg-white text-text-primary border border-gray-200 px-8 py-3 rounded-full text-sm font-medium hover:bg-gray-50 transition-colors disabled:opacity-50"
       >
-        {{ paying ? '處理中...' : '付款失敗' }}
+        {{ verifying ? '查詢中...' : '重新確認付款狀態' }}
+      </button>
+    </div>
+    <div v-else-if="order.status === 'failed'" class="flex flex-wrap gap-4">
+      <button
+        @click="handleVerifyPayment"
+        :disabled="verifying"
+        class="bg-white text-text-primary border border-gray-200 px-8 py-3 rounded-full text-sm font-medium hover:bg-gray-50 transition-colors disabled:opacity-50"
+      >
+        {{ verifying ? '查詢中...' : '重新確認付款狀態' }}
       </button>
     </div>
   </template>

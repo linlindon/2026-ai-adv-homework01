@@ -52,6 +52,10 @@ function initializeDatabase() {
       recipient_address TEXT NOT NULL,
       total_amount INTEGER NOT NULL,
       status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'paid', 'failed')),
+      merchant_trade_no TEXT UNIQUE,
+      ecpay_trade_no TEXT,
+      payment_type TEXT,
+      paid_at TEXT,
 
       created_at TEXT NOT NULL DEFAULT (datetime('now')),
       FOREIGN KEY (user_id) REFERENCES users(id)
@@ -68,9 +72,28 @@ function initializeDatabase() {
     );
   `);
 
+  migrateOrdersEcpayColumns();
+
   // Seed data
   seedAdminUser();
   seedProducts();
+}
+
+function migrateOrdersEcpayColumns() {
+  const existing = db.prepare("PRAGMA table_info(orders)").all().map(c => c.name);
+  const addColumn = (name, ddl) => {
+    if (!existing.includes(name)) {
+      db.exec(`ALTER TABLE orders ADD COLUMN ${name} ${ddl}`);
+    }
+  };
+  addColumn('merchant_trade_no', 'TEXT');
+  addColumn('ecpay_trade_no', 'TEXT');
+  addColumn('payment_type', 'TEXT');
+  addColumn('paid_at', 'TEXT');
+  db.exec(
+    'CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_merchant_trade_no ' +
+    'ON orders(merchant_trade_no) WHERE merchant_trade_no IS NOT NULL'
+  );
 }
 
 function seedAdminUser() {
